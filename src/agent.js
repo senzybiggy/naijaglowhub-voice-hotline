@@ -61,14 +61,25 @@ function extractPreorderItem(text) {
     /do you (?:sell|have|stock|carry|offer)\s+(?:a |an |the )?(.+)$/,
     /can you (?:get|source|find|order|supply)\s+(?:a |an |the )?(.+)$/,
     /(?:looking|searching) for\s+(?:a |an |the )?(.+)$/,
+    /i (?:really )?(?:want|need|would like|'d like) to (?:order|buy|pre-?order|get)\s+(?:a |an |the )?(.+)$/,
+    /(?:pre-?order|order|buy|get me)\s+(?:a |an |the )?(.+)$/,
     /i (?:really )?(?:need|want)\s+(?:a |an |the )?(.+)$/,
     /how much (?:is|for)\s+(?:a |an |the )?(.+)$/,
   ]
   for (const re of patterns) {
     const m = t.match(re)
     if (m) {
-      const item = m[1].replace(/\s+(please|for me)$/, '').trim()
-      if (item && item.length <= 80 && !/\b(price|cost|delivery|deliver|whatsapp|number)\b/.test(item)) return item
+      let item = m[1].replace(/\s+(please|for me|instead)$/, '').trim()
+      // "order two microwaves" -> "microwaves" (quantity is not part of the item)
+      item = item.replace(/^(?:one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+/, '')
+      if (!item || item.length > 80) continue
+      // Reject non-items: infinitives ("i want to order"), pronouns
+      // ("i want it"), bare quantities ("i want two" at the qty step).
+      if (/^to\b/.test(item)) continue
+      if (/^(it|that|this|one|some|any|them)$/.test(item)) continue
+      if (item.split(/\s+/).every((w) => w in NUMBER_WORDS || /^\d+$/.test(w))) continue
+      if (/\b(price|cost|delivery|deliver|whatsapp|number)\b/.test(item)) continue
+      return item
     }
   }
   return null
@@ -151,15 +162,9 @@ export class VoiceAgent {
     }
 
     // Order intent start: order verb + a listed product.
-    const orderVerb = /\b(order|buy|purchase|get me|i want|i need|i would like|i'd like)\b/.test(t)
-    const questionOnly = /\b(how much|price|cost|tell me|what is)\b/.test(t)
-    if (mentioned.length >= 1 && orderVerb && !questionOnly) {
-      const product = mentioned[0]
-      const qty = parseQuantity(text)
-      this.order = { product, qty, name: null, area: null, step: qty ? 'name' : 'qty' }
-      return qty
-        ? `Great choice. ${qty} ${product.shortName ?? product.name}, at ${spokenNaira(product.price)} each. May I have your name, please?`
-        : `Great choice. The ${product.shortName ?? product.name} is ${spokenNaira(product.price)}. How many would you like?`
+    const orderIntent = this.detectOrderIntent(text, t)
+    if (orderIntent) {
+      return this.startOrderReply(orderIntent.product, orderIntent.qty, 'Great choice. ')
     }
 
     // Price / product question about a listed product.
@@ -175,15 +180,16 @@ export class VoiceAgent {
 
     // Unlisted item -> pre-order lane. Never a price.
     const item = extractPreorderItem(text)
-    if (item) {
-      this.preorder = { item, step: 'confirm' }
-      return `We do not list the ${item} in our priced catalogue, so I cannot quote a price for it. ` +
-        `But you can pre-order it. The team will confirm the price and how long it will take on WhatsApp. ` +
-        `Shall I prepare that pre-order request for the ${item}?`
-    }
+    if (item) return this.preorderOfferReply(item)
 
-    // Greeting.
+    // Greeting. On the first turn Twilio has already spoken the
+    // welcomeGreeting; if the caller barged in with "hello?" during
+    // it, restart cleanly with a short greeting instead of repeating
+    // the full welcome (overlap heard in the Dec 10 live recording).
     if (/^(hi|hello|hey|good (morning|afternoon|evening))\b/.test(t)) {
+      if (this.history.length === 0) {
+        return `Hello, and welcome to ${STORE.name}. What are you looking for today?`
+      }
       return `Hello, and welcome to ${STORE.name}. Ask me about any of our seven products, or tell me what you would like to order.`
     }
 
@@ -379,9 +385,137 @@ export class VoiceAgent {
     return null
   }
 
+  /**
+   * Clear order intent for a catalogue product: order verb + listed
+   * product, not a price question, not negated, not a comparison.
+   * Returns {product, qty} or null. This takes precedence over
+   * yes/no parsing in confirm states (live-call bug, Dec 10: a pivot
+   * to "order two GlowBlend Pro" was swallowed by pre-order yes/no).
+   */
+  detectOrderIntent(text, t) {
+    const mentioned = findProducts(text)
+    if (mentioned.length === 0) return null
+    if (/\b(how much|price|cost|tell me|what is)\b/.test(t)) return null
+    if (/\b(compare|difference|versus|vs|better|which)\b/.test(t) && mentioned.length >= 2) return null
+    if (/\b(don't|do not|never|not)\b[^.]*\b(order|buy|want|need)\b/.test(t)) return null
+    if (/\bi (?:want|need|would like|'d like) to (?:know|ask|hear|see|check|find out)\b/.test(t)) return null
+    const orderVerb = /\b(order|buy|purchase|get me|i want|i need|i would like|i'd like)\b/.test(t)
+    if (!orderVerb) return null
+    return { product: mentioned[0], qty: parseQuantity(text) }
+  }
+
+  /**
+   * Explicit pre-order intent for an unlisted item ("pre-order a
+   * microwave", "I want a freezer instead"). Mere inquiries ("do you
+   * sell microwaves?") are NOT intent switches — those stay side
+   * questions so an order in progress survives them.
+   */
+  detectPreorderIntent(text, t) {
+    if (findProducts(text).length > 0) return null
+    if (/\b(don't|do not|never|not)\b[^.]*\b(order|buy|want|need|pre-?order)\b/.test(t)) return null
+    const explicit = /\bpre-?order\b/.test(t) ||
+      /\b(order|buy|get me)\b/.test(t) ||
+      /\bi (?:really )?(?:want|need|would like|'d like)\b/.test(t)
+    if (!explicit) return null
+    return extractPreorderItem(text)
+  }
+
+  /** Start (or restart) an order flow; qty already captured if stated. */
+  startOrderReply(product, qty, prefix = '') {
+    this.preorder = null
+    this.order = { product, qty, name: null, area: null, step: qty ? 'name' : 'qty' }
+    return prefix + (qty
+      ? `${qty} ${product.shortName ?? product.name}, at ${spokenNaira(product.price)} each. May I have your name, please?`
+      : `The ${product.shortName ?? product.name} is ${spokenNaira(product.price)}. How many would you like?`)
+  }
+
+  preorderOfferReply(item, prefix = '') {
+    this.order = null
+    this.preorder = { item, step: 'confirm' }
+    return prefix +
+      `We do not list the ${item} in our priced catalogue, so I cannot quote a price for it. ` +
+      `But you can pre-order it. The team will confirm the price and how long it will take on WhatsApp. ` +
+      `Shall I prepare that pre-order request for the ${item}?`
+  }
+
+  preorderHandoffReply() {
+    const { item } = this.preorder
+    console.log(`[agent] PRE-ORDER request prepared: ${item}`)
+    this.preorder = null
+    return `To send the pre-order, message us on WhatsApp at ${STORE.whatsappSpoken}, and say you would like to pre-order the ${item}. ` +
+      `The team will confirm the price and how long it will take, and take your pre-order there. Is there anything else?`
+  }
+
+  /**
+   * Intent switching from inside a structured flow. A clear new
+   * intent abandons the current flow (acknowledged out loud, never
+   * silently kept alongside) and starts the new one. Returns a
+   * reply, or null to let the current flow handle the utterance.
+   */
+  intentSwitchReply(text, t) {
+    const orderIntent = this.detectOrderIntent(text, t)
+    if (orderIntent) {
+      const { product, qty } = orderIntent
+      if (this.preorder) {
+        const dropped = this.preorder.item
+        return this.startOrderReply(product, qty,
+          `No problem, let's do the ${product.shortName ?? product.name} instead. ` +
+          `I will drop the ${dropped} pre-order. `)
+      }
+      if (this.order) {
+        const o = this.order
+        if (product.id === o.product.id) {
+          // Same product restated. A plain "yes" alongside it at
+          // confirmation still finalises; a different quantity
+          // updates the order and re-asks.
+          if (qty && qty !== o.qty) {
+            o.qty = qty
+            if (o.step === 'qty') o.step = 'name'
+            return o.step === 'confirm'
+              ? `Updated: ${qty} ${o.product.shortName ?? o.product.name}. ${this.confirmSummary()}`
+              : `Updated: ${qty} ${o.product.shortName ?? o.product.name}. ${this.pendingPrompt()}`
+          }
+          if (o.step === 'confirm' && /\b(yes|yeah|yep|correct|go ahead|please do|confirm)\b/.test(t)) return null
+          return `Of course. ${this.pendingPrompt()}`
+        }
+        // Different product: switch, keeping name/area already given.
+        o.product = product
+        if (qty) o.qty = qty
+        o.step = !o.qty ? 'qty' : !o.name ? 'name' : !o.area ? 'area' : 'confirm'
+        const ack = `No problem, let's do the ${product.shortName ?? product.name} instead. `
+        if (o.step === 'confirm') return ack + this.confirmSummary()
+        const prompt = this.pendingPrompt().replace(/^Back to your order: /, '')
+        return ack + prompt.charAt(0).toUpperCase() + prompt.slice(1)
+      }
+      return null
+    }
+
+    const preorderItem = this.detectPreorderIntent(text, t)
+    if (preorderItem) {
+      if (this.preorder) {
+        // Singular/plural-insensitive: restating the same item
+        // ("yes, pre-order the microwave" after "microwaves") is a yes.
+        const norm = (s) => s.toLowerCase().replace(/s\b/g, '').trim()
+        if (norm(preorderItem) === norm(this.preorder.item)) return this.preorderHandoffReply()
+        return this.preorderOfferReply(preorderItem,
+          `No problem, let's switch to the ${preorderItem} instead. `)
+      }
+      if (this.order) {
+        const dropped = this.order.product.shortName ?? this.order.product.name
+        return this.preorderOfferReply(preorderItem,
+          `No problem, I will drop the ${dropped} order. `)
+      }
+    }
+    return null
+  }
+
   async continueOrder(text, t) {
     const o = this.order
-    if (/^(stop|cancel)[.!]?$/.test(t) || /\b(cancel|never ?mind|forget it|stop the order|don't order|do not order)\b/.test(t)) {
+    // A clear new intent (different product, or explicit pre-order)
+    // switches flows before yes/no, cancel or change parsing sees it.
+    const switched = this.intentSwitchReply(text, t)
+    if (switched) return switched
+    if (/^(stop|cancel)[.!]?$/.test(t) || /\b(cancel|never ?mind|forget it|stop the order|don't order|do not order|don't want|do not want)\b/.test(t)) {
       this.order = null
       return 'No problem, I have cancelled that. Nothing has been ordered. Is there anything else I can help with?'
     }
@@ -404,6 +538,7 @@ export class VoiceAgent {
       case 'name': {
         const side = await this.sideQuestionReply(text, t)
         if (side) return side
+        if (/^(hi|hello|hey)[.!?]?$/.test(t)) return `Hello! ${this.pendingPrompt()}`
         if (/^(yes|yeah|no|nope)[.!]?$/.test(t)) return 'Sorry, may I have your name, please?'
         o.name = text.replace(/^(my name is|i am|i'm|this is)\s+/i, '').replace(/[.!]+$/, '').trim()
         o.step = 'area'
@@ -412,6 +547,7 @@ export class VoiceAgent {
       case 'area': {
         const side = await this.sideQuestionReply(text, t)
         if (side) return side
+        if (/^(hi|hello|hey)[.!?]?$/.test(t)) return `Hello! ${this.pendingPrompt()}`
         if (/^(yes|yeah|no|nope)[.!]?$/.test(t)) return 'Sorry, which area should delivery go to?'
         o.area = text.replace(/^(i live in|i am in|i'm in|delivery to|to)\s+/i, '').replace(/[.!]+$/, '').trim()
         o.step = 'confirm'
@@ -423,6 +559,13 @@ export class VoiceAgent {
         // and re-ask for confirmation rather than finalising.
         const side = await this.sideQuestionReply(text, t, { generic: false })
         if (side) return side
+        // A leading "no" wins over any yes-word later in the sentence
+        // ("no, that's not correct" must never finalise). "No problem"
+        // is not a refusal.
+        if (/^(no|nope|not yet|no thanks)\b(?! problem)/.test(t)) {
+          this.order = null
+          return 'No problem, I have cancelled that. Nothing has been ordered. Is there anything else I can help with?'
+        }
         const words = t.split(/\s+/).filter(Boolean).length
         const isYes = /\b(yes|yeah|yep|correct|go ahead|please do)\b/.test(t) ||
           (/\bconfirm\b/.test(t) && words <= 4)
@@ -434,10 +577,6 @@ export class VoiceAgent {
           return `Your order is prepared, but not placed yet. To complete it, message us on WhatsApp at ${STORE.whatsappSpoken}, ` +
             `and send: ${o.qty} ${o.product.shortName ?? o.product.name}, name ${o.name}, delivery area ${o.area}. ` +
             `The team will confirm your order and delivery there. Thank you for calling ${STORE.name}.`
-        }
-        if (/^(no|nope|not yet|no thanks)\b/.test(t)) {
-          this.order = null
-          return 'No problem, I have cancelled that. Nothing has been ordered. Is there anything else I can help with?'
         }
         if (/\b(wait|hold on|one moment)\b/.test(t)) {
           return `Of course, take your time. ${this.pendingPrompt()}`
@@ -453,21 +592,25 @@ export class VoiceAgent {
 
   async continuePreorder(text, t) {
     const p = this.preorder
-    if (/^(stop|cancel)[.!]?$/.test(t) || /\b(cancel|never ?mind|forget it)\b/.test(t)) {
+    // Intent switching first: "I want to order two GlowBlend Pro"
+    // during pre-order confirmation starts that order (quantity
+    // captured) instead of being swallowed by yes/no parsing —
+    // the exact loop from Dammy's live call, Dec 10 2026.
+    const switched = this.intentSwitchReply(text, t)
+    if (switched) return switched
+    if (/^(stop|cancel)[.!]?$/.test(t) || /\b(cancel|never ?mind|forget it|don't want|do not want)\b/.test(t)) {
       this.preorder = null
       return `No problem. Remember, anything home-related that is not in our catalogue can be pre-ordered on WhatsApp at ${STORE.whatsappSpoken}. What else can I help with?`
     }
     const side = await this.sideQuestionReply(text, t, { generic: false })
     if (side) return side
-    if (/\b(yes|yeah|yep|please|go ahead|okay|ok)\b/.test(t)) {
-      console.log(`[agent] PRE-ORDER request prepared: ${p.item}`)
-      this.preorder = null
-      return `To send the pre-order, message us on WhatsApp at ${STORE.whatsappSpoken}, and say you would like to pre-order the ${p.item}. ` +
-        `The team will confirm the price and how long it will take, and take your pre-order there. Is there anything else?`
-    }
-    if (/^(no|nope|not now|no thanks)\b/.test(t)) {
+    // "No" before "yes": "no please" is a refusal, not consent.
+    if (/^(no|nope|not now|no thanks)\b(?! problem)/.test(t)) {
       this.preorder = null
       return `No problem. Remember, anything home-related that is not in our catalogue can be pre-ordered on WhatsApp at ${STORE.whatsappSpoken}. What else can I help with?`
+    }
+    if (/\b(yes|yeah|yep|please|go ahead|okay|ok)\b/.test(t)) {
+      return this.preorderHandoffReply()
     }
     return (await this.sideQuestionReply(text, t)) ??
       `Shall I prepare that pre-order request for the ${p.item}? Please say yes or no.`

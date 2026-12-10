@@ -197,7 +197,74 @@ async function main() {
     msg = await say(call, 'Yes please')
     check('pre-order still completable after side question', /zero eight zero two/.test(msg.token), msg.token)
 
-    // 13. Global guardrail across the whole call
+    // 13. Intent switch out of pre-order confirm (live-call bug,
+    //     Dec 10 recording): pivot to a catalogue order must start
+    //     that order with quantity captured, not loop on yes/no.
+    msg = await say(call, 'Do you sell microwaves?')
+    check('pre-order offer for microwave', /shall i prepare that pre-order/i.test(msg.token), msg.token)
+    msg = await say(call, 'I want to order two GlowBlend Pro')
+    check('pivot from pre-order starts GlowBlend order, switch acknowledged',
+      /GlowBlend Pro/i.test(msg.token) && /instead/i.test(msg.token) && /drop the microwave/i.test(msg.token), msg.token)
+    check('quantity captured on pivot, name asked (not quantity again)',
+      /2 GlowBlend Pro/i.test(msg.token) && /your name/i.test(msg.token) && !/how many/i.test(msg.token), msg.token)
+    msg = await say(call, 'My name is Dammy')
+    msg = await say(call, 'Lekki, Lagos')
+    check('pivoted order reaches confirmation with correct total',
+      /fifty thousand naira/i.test(msg.token) && /shall i prepare/i.test(msg.token), msg.token)
+    msg = await say(call, 'Yes')
+    check('pivoted order completes with WhatsApp handoff',
+      /not placed yet/i.test(msg.token) && /zero eight zero two/.test(msg.token), msg.token)
+
+    // 14. "No" at pre-order confirm exits gracefully to open chat.
+    msg = await say(call, 'Do you sell microwaves?')
+    check('pre-order offer again', /shall i prepare that pre-order/i.test(msg.token), msg.token)
+    msg = await say(call, 'No')
+    check('no at pre-order confirm exits gracefully',
+      /no problem/i.test(msg.token) && /what else can i help/i.test(msg.token), msg.token)
+    msg = await say(call, 'How much is the GlowPot?')
+    check('price question works immediately after pre-order exit',
+      /twenty-three thousand naira/i.test(msg.token), msg.token)
+
+    // 15. Product switch during order confirmation.
+    msg = await say(call, 'I want to order the GlowBlend Pro')
+    msg = await say(call, 'One')
+    msg = await say(call, 'My name is Ada')
+    msg = await say(call, 'Ikeja, Lagos')
+    check('order reaches confirmation before switch', /shall i prepare/i.test(msg.token), msg.token)
+    msg = await say(call, 'Actually I want to order the GlowPot instead')
+    check('switch at confirmation changes product and total, re-asks',
+      /GlowPot/i.test(msg.token) && /twenty-three thousand naira/i.test(msg.token) &&
+      /shall i prepare/i.test(msg.token) && /Ada/.test(msg.token), msg.token)
+    msg = await say(call, 'Yes')
+    check('switched order completes for the new product',
+      /not placed yet/i.test(msg.token) && /GlowPot/.test(msg.token), msg.token)
+
+    // 16. Explicit pre-order intent during an order switches flows;
+    //     a mere inquiry ("do you sell...?") does not.
+    msg = await say(call, 'I want to order the GlowPot')
+    check('order starts before pre-order pivot', /how many/i.test(msg.token), msg.token)
+    msg = await say(call, 'Actually, I want to pre-order a microwave instead')
+    check('explicit pre-order pivot drops order, offers pre-order',
+      /drop the GlowPot order/i.test(msg.token) && /shall i prepare that pre-order/i.test(msg.token), msg.token)
+    msg = await say(call, 'No thanks')
+    check('pre-order pivot can be declined gracefully', /no problem/i.test(msg.token), msg.token)
+
+    // 17. First-turn greeting (caller barges in over welcomeGreeting
+    //     with "hello?") restarts short, without repeating the full
+    //     welcome. Fresh connection = fresh agent.
+    const call2 = await connect()
+    call2.send({
+      type: 'setup', sessionId: 'VXtest2', accountSid: 'ACtest',
+      callSid: 'CAtest0002', from: '+2348000000000', to: '+18722412897',
+      direction: 'inbound', callStatus: 'RINGING', customParameters: {},
+    })
+    msg = await say(call2, 'Hello?')
+    check('first-turn greeting is a short restart, no duplicated welcome',
+      /welcome to NaijaGlowHub/i.test(msg.token) && /what are you looking for/i.test(msg.token) &&
+      !/seven products/i.test(msg.token), msg.token)
+    call2.ws.close()
+
+    // 18. Global guardrail across the whole call
     check('no "free delivery" anywhere in replies', !allReplies.some((r) => /free delivery|delivery is free/i.test(r)))
 
     call.ws.close()
