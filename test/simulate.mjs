@@ -136,7 +136,68 @@ async function main() {
     check('agent does not claim order placed or paid',
       /not placed yet/i.test(msg.token) && !/order (is )?(placed|confirmed)/i.test(msg.token), msg.token)
 
-    // 8. Global guardrail across the whole call
+    // 8. Side question during confirmation (live-test bug, Dec 10):
+    //    "is delivery free?" must be answered, then confirmation
+    //    re-asked with the order intact and still completable.
+    msg = await say(call, 'I want to order the GlowPot')
+    msg = await say(call, 'One')
+    msg = await say(call, 'My name is Chidi')
+    msg = await say(call, 'Surulere, Lagos')
+    check('second order reaches confirmation', /shall i prepare/i.test(msg.token), msg.token)
+    msg = await say(call, 'Is delivery free?')
+    check('delivery question during confirmation gets approved answer',
+      msg.token.includes('Delivery is arranged and confirmed when you order on WhatsApp'), msg.token)
+    check('confirmation re-asked after side question, details kept',
+      /shall i prepare/i.test(msg.token) && /Chidi/.test(msg.token) && /Surulere/.test(msg.token), msg.token)
+    msg = await say(call, 'Yes')
+    check('order still completable after side question',
+      /not placed yet/i.test(msg.token) && /GlowPot/.test(msg.token) && /Chidi/.test(msg.token), msg.token)
+
+    // 9. Price question during quantity collection.
+    msg = await say(call, 'I want to order the rice cooker')
+    check('rice cooker order asks quantity', /how many/i.test(msg.token), msg.token)
+    msg = await say(call, 'How much is the GlowBlend Pro?')
+    check('price question during quantity answered correctly',
+      /twenty-five thousand naira/i.test(msg.token), msg.token)
+    check('quantity re-asked after price question', /how many/i.test(msg.token), msg.token)
+    msg = await say(call, 'One')
+    check('quantity accepted after side question, name asked', /name/i.test(msg.token), msg.token)
+    msg = await say(call, 'Cancel')
+    check('cancel during name step is graceful', /cancelled/i.test(msg.token), msg.token)
+
+    // 10. Cancel during confirmation: graceful, no handoff claim.
+    msg = await say(call, 'I want to order the baby bag')
+    msg = await say(call, 'One')
+    msg = await say(call, 'My name is Funke')
+    msg = await say(call, 'Yaba, Lagos')
+    check('third order reaches confirmation', /shall i prepare/i.test(msg.token), msg.token)
+    msg = await say(call, 'No, cancel it')
+    check('cancel during confirmation is graceful', /cancelled/i.test(msg.token) && /nothing has been ordered/i.test(msg.token), msg.token)
+    check('cancel makes no WhatsApp order handoff claim',
+      !/message us on whatsapp/i.test(msg.token) && !/prepared/i.test(msg.token), msg.token)
+
+    // 11. Change quantity during confirmation re-reads the summary.
+    msg = await say(call, 'I want to order the solar-ready iron')
+    msg = await say(call, 'One')
+    msg = await say(call, 'My name is Tunde')
+    msg = await say(call, 'Lekki, Lagos')
+    msg = await say(call, 'Change quantity to three')
+    check('change quantity updates total (3 x ₦26,000) and re-asks confirmation',
+      /seventy-eight thousand naira/i.test(msg.token) && /shall i prepare/i.test(msg.token), msg.token)
+    msg = await say(call, 'Yes')
+    check('changed order completes with new quantity', /3 solar-ready iron/i.test(msg.token), msg.token)
+
+    // 12. Side question during pre-order confirmation.
+    msg = await say(call, 'Do you sell a microwave?')
+    check('pre-order flow starts again', /pre-order/i.test(msg.token), msg.token)
+    msg = await say(call, 'Is delivery free?')
+    check('delivery question during pre-order answered, pre-order re-asked',
+      msg.token.includes('Delivery is arranged and confirmed when you order on WhatsApp') &&
+      /shall i prepare that pre-order/i.test(msg.token), msg.token)
+    msg = await say(call, 'Yes please')
+    check('pre-order still completable after side question', /zero eight zero two/.test(msg.token), msg.token)
+
+    // 13. Global guardrail across the whole call
     check('no "free delivery" anywhere in replies', !allReplies.some((r) => /free delivery|delivery is free/i.test(r)))
 
     call.ws.close()

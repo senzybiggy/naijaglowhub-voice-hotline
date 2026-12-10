@@ -74,6 +74,14 @@ function extractPreorderItem(text) {
   return null
 }
 
+function isQuestion(text) {
+  const t = text.trim().toLowerCase()
+  const words = t.split(/\s+/).filter(Boolean)
+  if (words.length < 3) return false
+  return t.endsWith('?') ||
+    /^(what|how|where|when|why|who|which|is|are|do|does|did|can|could|will|would)\b/.test(t)
+}
+
 function catalogueListSpoken() {
   return PRODUCTS.map((p) => `${p.shortName ?? p.name}, ${spokenNaira(p.price)}`).join('. ')
 }
@@ -192,35 +200,233 @@ export class VoiceAgent {
       `For anything else, the team is on WhatsApp at ${STORE.whatsappSpoken}. What are you looking for?`
   }
 
-  continueOrder(text, t) {
-    const o = this.order
-    if (/\b(cancel|stop|never ?mind|forget it)\b/.test(t)) {
-      this.order = null
-      return 'No problem, I have cancelled that. Is there anything else I can help with?'
+  /** The question the current structured flow is waiting on, re-asked
+   *  verbatim after any side question so collected details are kept. */
+  pendingPrompt() {
+    if (this.order) {
+      const o = this.order
+      switch (o.step) {
+        case 'qty': return `Back to your order: how many ${o.product.shortName ?? o.product.name} would you like?`
+        case 'name': return 'Back to your order: may I have your name, please?'
+        case 'area': return 'Back to your order: which area should delivery go to?'
+        case 'confirm': return `Back to your order: ${o.qty} ${o.product.shortName ?? o.product.name}, ` +
+          `total ${spokenNaira(o.product.price * o.qty)}, name ${o.name}, delivery area ${o.area}. ` +
+          'Shall I prepare this order for WhatsApp? Please say yes or no.'
+      }
     }
+    if (this.preorder) {
+      return `Back to the pre-order: shall I prepare that pre-order request for the ${this.preorder.item}? Please say yes or no.`
+    }
+    return 'What would you like to do?'
+  }
+
+  confirmSummary() {
+    const o = this.order
+    const total = o.product.price * o.qty
+    return `Let me confirm. ${o.qty} ${o.product.shortName ?? o.product.name}, at ${spokenNaira(o.product.price)} each. ` +
+      `Total, ${spokenNaira(total)}. Name, ${o.name}. Delivery area, ${o.area}. ` +
+      `${DELIVERY_ANSWER} Shall I prepare this order for WhatsApp? Please say yes or no.`
+  }
+
+  /**
+   * Deterministic answer to a recognisable side question asked in the
+   * middle of a structured flow, or null if the utterance is not one.
+   * Delivery / price / WhatsApp / unlisted-item answers never go to the
+   * LLM, so the hard rules hold by construction.
+   */
+  explicitSideAnswer(text, t) {
+    const mentioned = findProducts(text)
+
+    // Delivery cost / free delivery / timing.
+    if (/\b(deliver|delivery|shipping|dispatch)\b/.test(t) &&
+        (/\b(free|cost|charges?|fee|how|when|is|are|do|does|can|could|will)\b/.test(t) || t.includes('?'))) {
+      return DELIVERY_ANSWER
+    }
+
+    // Running total of the order being collected.
+    if (/\btotal\b/.test(t) && this.order?.qty) {
+      const o = this.order
+      return `The total for ${o.qty} ${o.product.shortName ?? o.product.name} is ${spokenNaira(o.product.price * o.qty)}, before delivery.`
+    }
+
+    // WhatsApp / contact / human.
+    if (/\b(whatsapp|contact|phone number|reach you|talk to someone|human)\b/.test(t)) {
+      return `You can reach the ${STORE.name} team on WhatsApp at ${STORE.whatsappSpoken}. That is ${STORE.whatsappDisplay}.`
+    }
+
+    // Opening hours: not data we hold, so say so and route to WhatsApp.
+    if (/\b(opening hours|what time|when do you (open|close)|are you open)\b/.test(t)) {
+      return `I do not have the shop's opening hours. The team can confirm on WhatsApp at ${STORE.whatsappSpoken}.`
+    }
+
+    // What can you do?
+    if (/\b(what can you do|how can you help|what do you do)\b/.test(t)) {
+      return 'I can tell you our prices, compare products, help you prepare an order, or set up a pre-order for anything home-related that is not in our catalogue.'
+    }
+
+    // Catalogue listing.
+    if (/\b(what do you (sell|have|stock)|what products|list (of )?products|catalogue|catalog)\b/.test(t)) {
+      return `We have seven products with listed prices. ${catalogueListSpoken()}.`
+    }
+
+    // Comparison of two listed products.
+    if (/\b(compare|difference|versus|vs|better|which)\b/.test(t) && mentioned.length >= 2) {
+      const [a, b] = mentioned
+      const cheaper = a.price === b.price ? null : (a.price < b.price ? a : b)
+      const priceLine = cheaper
+        ? `On price, the ${cheaper.shortName ?? cheaper.name} is cheaper, at ${spokenNaira(cheaper.price)}.`
+        : `Both cost the same, ${spokenNaira(a.price)}.`
+      return `The ${a.shortName ?? a.name} is ${spokenNaira(a.price)}. ${a.oneLiner} ` +
+        `The ${b.shortName ?? b.name} is ${spokenNaira(b.price)}. ${b.oneLiner} ${priceLine}`
+    }
+
+    // Price / product question. "How much is it?" means the product in
+    // the current order; in a pre-order there is never a price to quote.
+    if (/\b(how much|price|cost|tell me about|what is|what's)\b/.test(t)) {
+      if (mentioned.length >= 1) {
+        return mentioned.map((p) => `The ${p.shortName ?? p.name} is ${spokenNaira(p.price)}. ${p.oneLiner}`).join(' ')
+      }
+      if (/\b(it|that|this)\b/.test(t) && this.order) {
+        const p = this.order.product
+        return `The ${p.shortName ?? p.name} is ${spokenNaira(p.price)}.`
+      }
+      if (this.preorder) {
+        return `I cannot quote a price for the ${this.preorder.item}. The team will confirm the price and how long it will take on WhatsApp.`
+      }
+    }
+
+    // Unlisted item: pre-order routing info only. The current flow is
+    // NOT replaced, so an order in progress is never abandoned.
+    if (mentioned.length === 0 &&
+        /\b(do you (sell|have|stock|carry|offer)|can you (get|source|find|supply)|how much (is|for)|looking for|searching for)\b/.test(t)) {
+      const item = extractPreorderItem(text)
+      if (item) {
+        return `We do not list the ${item} in our priced catalogue, so I cannot quote a price for it. ` +
+          `But it can be pre-ordered: message the team on WhatsApp at ${STORE.whatsappSpoken}, ` +
+          'say what you need, and they will confirm the price and how long it will take.'
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Answer a side question (deterministic first, Gemini behind the
+   * guardrail filter for anything else that is clearly a question),
+   * then re-ask the pending prompt. Returns null when the utterance
+   * is not a side question and should be consumed as the answer.
+   * `generic: false` skips the free-form fallback for steps whose
+   * answer can itself be phrased as a question ("Can I have two?").
+   */
+  async sideQuestionReply(text, t, { generic = true } = {}) {
+    const explicit = this.explicitSideAnswer(text, t)
+    if (explicit) return `${explicit} ${this.pendingPrompt()}`
+    if (!generic || !isQuestion(text)) return null
+    if (this.llmEnabled) {
+      const llmReply = await this.askGemini(text).catch((err) => {
+        console.error('[agent] Gemini error, falling back:', err.message)
+        return null
+      })
+      if (llmReply && !violatesRules(llmReply)) return `${llmReply} ${this.pendingPrompt()}`
+      if (llmReply) console.error('[agent] Gemini reply rejected by guardrail:', violatesRules(llmReply))
+    }
+    return `I do not have that information, but the team can help on WhatsApp at ${STORE.whatsappSpoken}. ${this.pendingPrompt()}`
+  }
+
+  /**
+   * Change requests inside an order ("change quantity to three",
+   * "make it two instead", "switch to the GlowPot", "change name to
+   * Ada", "change area to Lekki"). Returns a reply, or null.
+   */
+  orderChangeReply(text, t) {
+    const o = this.order
+    const afterChange = (what) => {
+      if (o.step === 'confirm') return `Updated: ${what}. ${this.confirmSummary()}`
+      if (o.step === 'qty' && o.qty) { o.step = 'name'; return `Updated: ${what}. May I have your name, please?` }
+      return `Updated: ${what}. ${this.pendingPrompt()}`
+    }
+
+    if (/\b(change|adjust|update|make it|instead)\b/.test(t)) {
+      const nameChange = t.match(/\b(?:change|update)\b.*\bname\b.*\bto\s+(.+)$/)
+      if (nameChange) {
+        o.name = nameChange[1].replace(/[.!?]+$/, '').trim()
+        if (o.step === 'name') o.step = 'area'
+        return afterChange(`name, ${o.name}`)
+      }
+      const areaChange = t.match(/\b(?:change|update)\b.*\b(?:area|address)\b.*\bto\s+(.+)$/)
+      if (areaChange) {
+        o.area = areaChange[1].replace(/[.!?]+$/, '').trim()
+        if (o.step === 'area') o.step = 'confirm'
+        return o.step === 'confirm'
+          ? `Updated: delivery area, ${o.area}. ${this.confirmSummary()}`
+          : afterChange(`delivery area, ${o.area}`)
+      }
+      const qtyChange = /\b(?:change|adjust|update)\b.*\b(?:quantity|qty|number)\b/.test(t) ||
+        /\bmake it\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\b/.test(t) ||
+        /\b(?:one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+instead\b/.test(t)
+      if (qtyChange) {
+        const qty = parseQuantity(text)
+        if (qty) { o.qty = qty; return afterChange(`${qty} ${o.product.shortName ?? o.product.name}`) }
+      }
+      if (/\b(change|switch|swap)\b/.test(t)) {
+        const mentioned = findProducts(text).filter((p) => p.id !== o.product.id)
+        if (mentioned.length >= 1) {
+          o.product = mentioned[0]
+          return afterChange(`${o.product.shortName ?? o.product.name}, at ${spokenNaira(o.product.price)} each`)
+        }
+      }
+    }
+    return null
+  }
+
+  async continueOrder(text, t) {
+    const o = this.order
+    if (/^(stop|cancel)[.!]?$/.test(t) || /\b(cancel|never ?mind|forget it|stop the order|don't order|do not order)\b/.test(t)) {
+      this.order = null
+      return 'No problem, I have cancelled that. Nothing has been ordered. Is there anything else I can help with?'
+    }
+    const change = this.orderChangeReply(text, t)
+    if (change) return change
+
     switch (o.step) {
       case 'qty': {
+        const side = await this.sideQuestionReply(text, t, { generic: false })
+        if (side) return side
         const qty = parseQuantity(text)
-        if (!qty) return 'Sorry, how many would you like? Please say a number, like one or two.'
-        o.qty = qty
-        o.step = 'name'
-        return `${qty} it is. May I have your name, please?`
+        if (qty) {
+          o.qty = qty
+          o.step = 'name'
+          return `${qty} it is. May I have your name, please?`
+        }
+        return (await this.sideQuestionReply(text, t)) ??
+          'Sorry, how many would you like? Please say a number, like one or two.'
       }
       case 'name': {
+        const side = await this.sideQuestionReply(text, t)
+        if (side) return side
+        if (/^(yes|yeah|no|nope)[.!]?$/.test(t)) return 'Sorry, may I have your name, please?'
         o.name = text.replace(/^(my name is|i am|i'm|this is)\s+/i, '').replace(/[.!]+$/, '').trim()
         o.step = 'area'
         return `Thank you, ${o.name}. Which area should delivery go to? For example, Ikeja in Lagos.`
       }
       case 'area': {
+        const side = await this.sideQuestionReply(text, t)
+        if (side) return side
+        if (/^(yes|yeah|no|nope)[.!]?$/.test(t)) return 'Sorry, which area should delivery go to?'
         o.area = text.replace(/^(i live in|i am in|i'm in|delivery to|to)\s+/i, '').replace(/[.!]+$/, '').trim()
         o.step = 'confirm'
-        const total = o.product.price * o.qty
-        return `Let me confirm. ${o.qty} ${o.product.shortName ?? o.product.name}, at ${spokenNaira(o.product.price)} each. ` +
-          `Total, ${spokenNaira(total)}. Name, ${o.name}. Delivery area, ${o.area}. ` +
-          `${DELIVERY_ANSWER} Shall I prepare this order for WhatsApp? Please say yes or no.`
+        return this.confirmSummary()
       }
       case 'confirm': {
-        if (/\b(yes|yeah|yep|correct|confirm|go ahead|please do)\b/.test(t)) {
+        // A side question wins over yes/no in the same breath
+        // ("yes, but is delivery free?"): answer it, keep the order,
+        // and re-ask for confirmation rather than finalising.
+        const side = await this.sideQuestionReply(text, t, { generic: false })
+        if (side) return side
+        const words = t.split(/\s+/).filter(Boolean).length
+        const isYes = /\b(yes|yeah|yep|correct|go ahead|please do)\b/.test(t) ||
+          (/\bconfirm\b/.test(t) && words <= 4)
+        if (isYes) {
           const total = o.product.price * o.qty
           const summary = `${o.qty} ${o.product.name}, total ${displayNaira(total)}, name ${o.name}, area ${o.area}`
           console.log(`[agent] ORDER INTENT prepared: ${summary}`)
@@ -229,11 +435,15 @@ export class VoiceAgent {
             `and send: ${o.qty} ${o.product.shortName ?? o.product.name}, name ${o.name}, delivery area ${o.area}. ` +
             `The team will confirm your order and delivery there. Thank you for calling ${STORE.name}.`
         }
-        if (/\b(no|not yet|wait)\b/.test(t)) {
+        if (/^(no|nope|not yet|no thanks)\b/.test(t)) {
           this.order = null
-          return 'No problem. Nothing has been ordered. Is there anything else I can help with?'
+          return 'No problem, I have cancelled that. Nothing has been ordered. Is there anything else I can help with?'
         }
-        return 'Please say yes to prepare the order for WhatsApp, or no to cancel.'
+        if (/\b(wait|hold on|one moment)\b/.test(t)) {
+          return `Of course, take your time. ${this.pendingPrompt()}`
+        }
+        return (await this.sideQuestionReply(text, t)) ??
+          'Please say yes to prepare the order for WhatsApp, or no to cancel. You can also ask me a question, or say change quantity.'
       }
       default:
         this.order = null
@@ -241,16 +451,26 @@ export class VoiceAgent {
     }
   }
 
-  continuePreorder(text, t) {
+  async continuePreorder(text, t) {
     const p = this.preorder
+    if (/^(stop|cancel)[.!]?$/.test(t) || /\b(cancel|never ?mind|forget it)\b/.test(t)) {
+      this.preorder = null
+      return `No problem. Remember, anything home-related that is not in our catalogue can be pre-ordered on WhatsApp at ${STORE.whatsappSpoken}. What else can I help with?`
+    }
+    const side = await this.sideQuestionReply(text, t, { generic: false })
+    if (side) return side
     if (/\b(yes|yeah|yep|please|go ahead|okay|ok)\b/.test(t)) {
       console.log(`[agent] PRE-ORDER request prepared: ${p.item}`)
       this.preorder = null
       return `To send the pre-order, message us on WhatsApp at ${STORE.whatsappSpoken}, and say you would like to pre-order the ${p.item}. ` +
         `The team will confirm the price and how long it will take, and take your pre-order there. Is there anything else?`
     }
-    this.preorder = null
-    return `No problem. Remember, anything home-related that is not in our catalogue can be pre-ordered on WhatsApp at ${STORE.whatsappSpoken}. What else can I help with?`
+    if (/^(no|nope|not now|no thanks)\b/.test(t)) {
+      this.preorder = null
+      return `No problem. Remember, anything home-related that is not in our catalogue can be pre-ordered on WhatsApp at ${STORE.whatsappSpoken}. What else can I help with?`
+    }
+    return (await this.sideQuestionReply(text, t)) ??
+      `Shall I prepare that pre-order request for the ${p.item}? Please say yes or no.`
   }
 
   /** Gemini generateContent call. Throws on HTTP/network failure. */
