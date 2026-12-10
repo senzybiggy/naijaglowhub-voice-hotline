@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"NaijaGlowHub voice ordering hotline — Twilio Conversation Relay backend (Track 1, Twilio Voice AI Hackathon)","engines":{"node":">=18"},"name":"naijaglowhub-voice-hotline","private":true,"scripts":{"start":"node src/server.js","test":"node test/simulate.mjs"},"type":"module","version":"0.1.0"}
